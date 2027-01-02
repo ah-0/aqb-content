@@ -1,0 +1,184 @@
+name: Clean content and history
+
+# Manual cleanup for ah-0/aqb-content. One run:
+#   1. Squashes main into a single commit, deleting all old commits.
+#   2. Requests a fresh GitHub Pages build (a push made with GITHUB_TOKEN
+#      does not trigger one by itself) and waits for it.
+#   3. Deletes old github-pages deployments, keeping the active one.
+#   4. Deletes old completed workflow runs, keeping only this run.
+# It deletes no files. Safe to run again later: with one commit already,
+# it just republishes Pages and cleans deployments/runs.
+#
+# Paste as .github/workflows/clean-content.yml
+# Pages source stays "Deploy from a branch" (main, / root) - do not change it,
+# so normal edits to app-config.json keep publishing by themselves.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+  deployments: write
+  pages: write
+
+concurrency:
+  group: clean-content
+  cancel-in-progress: false
+
+jobs:
+  clean:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Squash history into one commit
+        id: clean
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          old_sha="$(git rev-parse HEAD)"
+          commit_count="$(git rev-list --count HEAD)"
+          echo "main: $old_sha ($commit_count commits)"
+
+          if [ "$commit_count" -eq 1 ]; then
+            echo "Already clean: history is a single commit."
+            echo "new_sha=$old_sha" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Orphan branch: the index holds exactly the current files, so
+          # the single new commit has the identical tree.
+          git checkout --orphan clean-history
+          git commit -q -m "aqb-content"
+
+          # Guard before anything is pushed: the live config must survive.
+          if ! git ls-tree -r --name-only HEAD | grep -qx 'app-config.json'; then
+            echo "::error::app-config.json missing from the clean tree. Aborting before any push."
+            exit 1
+          fi
+          echo "Files in the clean commit:"
+          git ls-tree -r --name-only HEAD
+
+          # Keep an identical copy of the workflow files on a temporary
+          # branch during the force push, then delete it. This avoids
+          # GitHub rejecting the push because the new root commit contains
+          # workflow files.
+          keepalive="clean-history-keepalive-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          cleanup() {
+            git push origin --delete "$keepalive" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          git push origin "$old_sha:refs/heads/$keepalive"
+          git push --force-with-lease="main:$old_sha" origin HEAD:main
+
+          cleanup
+          trap - EXIT
+
+          new_sha="$(git rev-parse HEAD)"
+          echo "History squashed into one commit: $new_sha"
+          echo "new_sha=$new_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Republish GitHub Pages and wait for the build
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_SHA: ${{ steps.clean.outputs.new_sha }}
+        shell: bash
+        run: |
+          set -uo pipefail
+
+          build_type="$(gh api "repos/${GITHUB_REPOSITORY}/pages" --jq '.build_type // ""' 2>/dev/null || true)"
+          echo "Pages build type: ${build_type:-unknown}"
+          if [ "$build_type" != "legacy" ]; then
+            echo "::warning::Pages source is not 'Deploy from a branch', so no build was requested."
+            echo "::warning::Set Settings > Pages > Source to 'Deploy from a branch' (main, / root), then run this workflow again."
+            exit 0
+          fi
+
+          if ! gh api -X POST "repos/${GITHUB_REPOSITORY}/pages/builds" >/dev/null 2>&1; then
+            echo "::warning::Could not request a Pages build. The old deployment keeps serving until the next push you make yourself."
+            exit 0
+          fi
+          echo "Pages build requested for $NEW_SHA, waiting..."
+
+          for i in $(seq 1 24); do
+            read -r status commit <<<"$(gh api "repos/${GITHUB_REPOSITORY}/pages/builds/latest" \
+              --jq '"\(.status) \(.commit)"' 2>/dev/null || echo 'unknown unknown')"
+            echo "Build status: $status (commit $commit)"
+            if [ "$commit" = "$NEW_SHA" ] && [ "$status" = "built" ]; then
+              echo "Pages republished from the clean commit."
+              exit 0
+            fi
+            if [ "$commit" = "$NEW_SHA" ] && [ "$status" = "errored" ]; then
+              echo "::warning::Pages build errored. The old deployment keeps serving."
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::warning::Pages build did not finish in time; it may still complete on its own."
+
+      - name: Delete old Pages deployments
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Keep the newest deployment and any whose latest state is
+          # success (the active site); delete the older inactive ones.
+          ids="$(gh api "repos/${GITHUB_REPOSITORY}/deployments?environment=github-pages&per_page=100" --jq '.[1:] | .[].id' 2>/dev/null || true)"
+          if [ -z "$ids" ]; then
+            echo "No old deployments to delete."
+            exit 0
+          fi
+          for id in $ids; do
+            state="$(gh api "repos/${GITHUB_REPOSITORY}/deployments/${id}/statuses?per_page=1" --jq '.[0].state // ""' 2>/dev/null || true)"
+            case "$state" in
+              success|queued|pending|in_progress)
+                echo "Keeping deployment $id (state: $state)."
+                continue
+                ;;
+            esac
+            if [ "$state" != "inactive" ]; then
+              gh api -X POST "repos/${GITHUB_REPOSITORY}/deployments/${id}/statuses" -f state=inactive >/dev/null 2>&1 || true
+            fi
+            if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/deployments/${id}" >/dev/null 2>&1; then
+              echo "Deleted old deployment $id."
+            else
+              echo "::warning::Could not delete old deployment $id."
+            fi
+          done
+
+      - name: Delete old workflow runs
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Delete every completed workflow run except this one. Runs still
+          # queued or in progress are skipped and cleaned on the next run.
+          ids="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/actions/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.id != ${CURRENT_RUN_ID} and .status == \"completed\") | .id" 2>/dev/null || true)"
+          if [ -z "$ids" ]; then
+            echo "No old workflow runs to delete."
+            exit 0
+          fi
+          for id in $ids; do
+            if gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/runs/${id}" >/dev/null 2>&1; then
+              echo "Deleted old workflow run $id."
+            else
+              echo "::warning::Could not delete old workflow run $id."
+            fi
+          done
